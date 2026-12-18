@@ -20,6 +20,11 @@ rooms and who's in them, live. Click Join and the game starts in that room. The 
 `PUBLIC` is always listed. A private room is listed only if you add `listed=1` to
 `m2online.ini`.
 
+**Updates:** from 0.4.0 on, when the game starts the mod checks this repository's newest
+release and, if there's a newer one, downloads it (checked against GitHub's SHA-256) and
+uses it from the next start. `m2online.log` says what happened. Set `update=0` in
+`m2online.ini` to turn that off; the setup's "Update" option does the same on demand.
+
 Run the setup again to change your room or name, or to uninstall. Windows SmartScreen
 may warn because the exe isn't code-signed: click "More info" > "Run anyway".
 
@@ -66,3 +71,10 @@ cd hook && cargo test
 cd installer && bun build --compile --target=bun-windows-x64 installer.ts --outfile ../dist/M2OnlineSetup.exe
 cd relay && bun build --compile --target=bun-linux-x64 relay.ts --outfile ../dist/m2online-relay-linux
 ```
+
+## Releasing
+
+Attach `m2online.dll` (the hook as built, `hook/target/i686-pc-windows-msvc/release/m2online.dll`)
+to every release next to `M2OnlineSetup.exe`, and bump the version in `hook/Cargo.toml`
+and `installer/installer.ts`. The in-game updater and the setup's Update option download
+that DLL from the newest release, pre-releases included.

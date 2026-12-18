@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 
 mod proto;
 mod signal;
+mod update;
 use proto::*;
 
 // ---------------------------------------------------------------- FFI
@@ -105,6 +106,8 @@ struct Config {
     p2p: bool,
     /// Show this room (code + player names) in the server browser.
     listed: Option<bool>,
+    /// Check GitHub for a newer version when the game starts.
+    update: bool,
 }
 
 /// Room used when none is set: everyone with the mod and no room code meets here, like
@@ -120,6 +123,7 @@ fn load_config() -> Config {
         verbose: false,
         p2p: true,
         listed: None,
+        update: true,
     };
     if let Ok(text) = std::fs::read_to_string(game_dir().join("m2online.ini")) {
         for line in text.lines() {
@@ -137,6 +141,7 @@ fn load_config() -> Config {
                     "verbose" => c.verbose = v == "1" || v.eq_ignore_ascii_case("true"),
                     "p2p" => c.p2p = v != "0" && !v.eq_ignore_ascii_case("false"),
                     "listed" => c.listed = Some(v == "1" || v.eq_ignore_ascii_case("true")),
+                    "update" => c.update = v != "0" && !v.eq_ignore_ascii_case("false"),
                     _ => {}
                 }
             }
@@ -148,6 +153,7 @@ fn load_config() -> Config {
     if let Ok(v) = std::env::var("M2ONLINE_NAME") { c.name = v; }
     if std::env::var("M2ONLINE_P2P").map(|v| v == "0").unwrap_or(false) { c.p2p = false; }
     if let Ok(v) = std::env::var("M2ONLINE_LISTED") { c.listed = Some(v == "1"); }
+    if std::env::var("M2ONLINE_UPDATE").map(|v| v == "0").unwrap_or(false) { c.update = false; }
     if c.room.is_empty() {
         c.room = DEFAULT_ROOM.into();
     }
@@ -857,6 +863,11 @@ fn init(module: *mut c_void) {
     }
     logf!("m2online {} loaded", env!("CARGO_PKG_VERSION"));
     unsafe { install_hooks() };
+    // Only inside the game itself (not the tester).
+    let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_lowercase())).unwrap_or_default();
+    if exe.starts_with("majesty") {
+        update::start();
+    }
 }
 
 #[no_mangle]
