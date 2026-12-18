@@ -7,14 +7,17 @@
 //
 //   M2OnlineSetup.exe                       interactive menu
 //   M2OnlineSetup.exe install [--dir D] [--relay host:port] [--room CODE] [--name NAME]
+//   M2OnlineSetup.exe update [--dir D]      install the newest release from GitHub
 //   M2OnlineSetup.exe uninstall [--dir D]
 
 import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
+import { createHash } from "node:crypto";
 // Embedded into the compiled exe by `bun build --compile`.
 import hookPath from "../hook/target/i686-pc-windows-msvc/release/m2online.dll" with { type: "file" };
 
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
+const REPO = "Syenar/m2online";
 const DEFAULT_RELAY = process.env.M2ONLINE_DEFAULT_RELAY ?? ""; // optional, baked in at build time
 const MARKER = "m2online"; // our DLL contains this string; used to recognise our own file
 
@@ -112,7 +115,7 @@ function readIni(dir: string): Record<string, string> {
   return out;
 }
 
-function writeIni(dir: string, cfg: { relay: string; room: string; name: string; listed?: string }) {
+function writeIni(dir: string, cfg: { relay: string; room: string; name: string; listed?: string; update?: string }) {
   const text = [
     "# Majesty 2 online play (m2online). Everyone with the same room code sees each",
     "# other's games under Multiplayer > LAN. Room PUBLIC is the open lobby.",
@@ -122,6 +125,8 @@ function writeIni(dir: string, cfg: { relay: string; room: string; name: string;
     `name=${cfg.name}`,
     "# listed=1 shows your room in the server browser (PUBLIC is always listed)",
     `listed=${cfg.listed ?? ""}`,
+    "# update=0 stops the game from installing new versions of the mod by itself",
+    `update=${cfg.update ?? "1"}`,
     "# set enabled=0 to play plain LAN only",
     "enabled=1",
     "verbose=0",
@@ -172,21 +177,66 @@ async function install(dir: string, interactive: boolean) {
     name: flag("name") ?? (interactive ? ask("Your player name", old.name || process.env.USERNAME || "Player") : old.name || process.env.USERNAME || "Player"),
   };
 
-  const target = join(dir, "dinput8.dll");
-  const backup = target + ".m2online-backup";
-  if (existsSync(target) && !isOurs(target) && !existsSync(backup)) {
-    renameSync(target, backup);
-    console.log(`Kept your existing dinput8.dll as ${backup}`);
-  }
-  writeFileSync(target, new Uint8Array(await Bun.file(hookPath).arrayBuffer()));
-  writeIni(dir, { ...cfg, listed: old.listed });
+  putHook(dir, new Uint8Array(await Bun.file(hookPath).arrayBuffer()));
+  writeIni(dir, { ...cfg, listed: old.listed, update: old.update });
   registerJoinLinks(dir);
   console.log(`\nInstalled m2online ${VERSION} into ${dir}`);
   console.log(`  room:  ${cfg.room}\n  name:  ${cfg.name}${cfg.relay ? `\n  relay: ${cfg.relay}` : ""}`);
   console.log("\nStart the game normally, go to Multiplayer > LAN, and host or join.");
   console.log("Everyone with the same room code shows up as if they were on your LAN. No ports to open.");
   console.log("Server browser: https://syenar.github.io/m2online/ (its Join buttons now work on this PC).");
-  console.log("Run this setup again any time to change room or name, or to uninstall.");
+  console.log("The mod updates itself from GitHub when the game starts. Run this setup again to change room or name, or to uninstall.");
+}
+
+function putHook(dir: string, bytes: Uint8Array) {
+  const target = join(dir, "dinput8.dll");
+  const backup = target + ".m2online-backup";
+  if (existsSync(target) && !isOurs(target) && !existsSync(backup)) {
+    renameSync(target, backup);
+    console.log(`Kept your existing dinput8.dll as ${backup}`);
+  }
+  writeFileSync(target, bytes);
+}
+
+// ------------------------------------------------------------------ updates
+// The game updates the mod by itself when it starts (hook/src/update.rs). This does the
+// same on demand. Every release attaches m2online.dll for that.
+
+type Release = { tag_name: string; assets: { name: string; browser_download_url: string; digest?: string | null }[] };
+
+const parseVersion = (v: string) => v.replace(/^v/i, "").split(/[.\-+]/).slice(0, 3).map((x) => Number(x) || 0);
+const newer = (a: string, b: string) => {
+  const x = parseVersion(a), y = parseVersion(b);
+  for (let i = 0; i < 3; i++) if ((x[i] ?? 0) !== (y[i] ?? 0)) return (x[i] ?? 0) > (y[i] ?? 0);
+  return false;
+};
+
+/// The version of the installed hook, from the version string it carries.
+function installedVersion(dir: string): string | null {
+  const f = join(dir, "dinput8.dll");
+  if (!isOurs(f)) return null;
+  const m = readFileSync(f).toString("latin1").match(/m2online\/(\d+\.\d+\.\d+)/);
+  return m ? m[1]! : null;
+}
+
+async function update(dir: string) {
+  if (gameRunning()) throw new Error("Majesty 2 is running. Close it and try again (the game also updates the mod by itself when it starts).");
+  // Newest release, pre-releases included (that's how this project ships).
+  const res = await fetch(`https://api.github.com/repos/${REPO}/releases?per_page=5`, { headers: { Accept: "application/vnd.github+json" } });
+  if (!res.ok) throw new Error(`GitHub answered ${res.status}`);
+  const rel = ((await res.json()) as Release[])[0];
+  if (!rel) { console.log("No releases yet."); return; }
+  const have = installedVersion(dir) ?? "0.0.0";
+  console.log(`Installed: ${installedVersion(dir) ?? "unknown"}   Latest: ${rel.tag_name}`);
+  if (!newer(rel.tag_name, have)) { console.log("You have the latest version."); return; }
+  const asset = rel.assets.find((a) => a.name === "m2online.dll");
+  if (!asset) throw new Error(`release ${rel.tag_name} has no m2online.dll; download M2OnlineSetup.exe from it instead`);
+  const bytes = new Uint8Array(await (await fetch(asset.browser_download_url)).arrayBuffer());
+  const want = asset.digest?.replace(/^sha256:/, "").toLowerCase();
+  if (want && createHash("sha256").update(bytes).digest("hex") !== want) throw new Error("download is damaged (checksum mismatch)");
+  if (!Buffer.from(bytes).includes(Buffer.from(MARKER))) throw new Error("download is not an m2online DLL");
+  putHook(dir, bytes);
+  console.log(`Updated to ${rel.tag_name}.`);
 }
 
 // ------------------------------------------------------------------ server browser links
@@ -230,7 +280,7 @@ function uninstall(dir: string) {
   const backup = target + ".m2online-backup";
   if (isOurs(target)) unlinkSync(target);
   if (existsSync(backup)) renameSync(backup, target);
-  for (const f of ["m2online.ini", "m2online.log", JOIN_SCRIPT]) if (existsSync(join(dir, f))) unlinkSync(join(dir, f));
+  for (const f of ["m2online.ini", "m2online.log", "m2online-update.txt", "dinput8.dll.old", "dinput8.dll.new", JOIN_SCRIPT]) if (existsSync(join(dir, f))) unlinkSync(join(dir, f));
   Bun.spawnSync(["reg", "delete", "HKCU\\Software\\Classes\\m2online", "/f"]);
   console.log(`Removed m2online from ${dir}. The game is back to stock.`);
 }
@@ -241,12 +291,14 @@ async function main() {
   const interactive = !cmd;
   const dir = pickDir();
   console.log(`Game folder: ${dir}`);
-  console.log(`Status: ${isOurs(join(dir, "dinput8.dll")) ? "installed" : "not installed"}\n`);
+  const v = installedVersion(dir);
+  console.log(`Status: ${v ? `installed (${v})` : isOurs(join(dir, "dinput8.dll")) ? "installed" : "not installed"}\n`);
   if (!cmd) {
-    console.log("  1) Install or change settings\n  2) Uninstall\n  3) Quit");
-    cmd = { "1": "install", "2": "uninstall" }[ask("Choose", "1")] ?? "quit";
+    console.log("  1) Install or change settings\n  2) Update to the newest version\n  3) Uninstall\n  4) Quit");
+    cmd = { "1": "install", "2": "update", "3": "uninstall" }[ask("Choose", "1")] ?? "quit";
   }
   if (cmd === "install") await install(dir, interactive);
+  else if (cmd === "update") await update(dir);
   else if (cmd === "uninstall") uninstall(dir);
 }
 
