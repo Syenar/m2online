@@ -25,6 +25,7 @@
   td.room { font-family: Consolas, monospace; font-size: 16px; color: var(--gold); white-space: nowrap; }
   td.count { font-variant-numeric: tabular-nums; white-space: nowrap; }
   td.names { color: var(--muted); }
+  .badge { display: inline-block; margin: 4px 6px 0 0; padding: 2px 8px; border-radius: 10px; font-size: 12px; font-weight: 600; background: rgba(80, 200, 120, .15); color: var(--green); border: 1px solid var(--green); white-space: nowrap; }
   .btn { display: inline-block; background: var(--gold); color: #1a1408; font-weight: 600; text-decoration: none; padding: 8px 14px; border-radius: 6px; border: 0; cursor: pointer; font-size: 14px; white-space: nowrap; }
   .btn:hover { filter: brightness(1.1); }
   .btn.ghost { background: transparent; color: var(--gold); border: 1px solid var(--gold); }
@@ -102,6 +103,12 @@
         name: clean(m.name) || "Player",
         room: room && roomOk(room) ? room : null,
         ver: clean(m.ver, 12),
+        host: m.host && typeof m.host === "object" ? {
+          name: clean(m.host.name, 24) || "LAN game",
+          players: Math.max(0, Math.min(16, m.host.players | 0)),
+          max: Math.max(1, Math.min(16, m.host.max | 0)),
+          pw: m.host.pw === true,
+        } : null,
         seen: Date.now(),
       });
       render();
@@ -116,7 +123,7 @@
     for (const p of players.values()) {
       if (!p.room) { priv++; continue; }
       if (!rooms.has(p.room)) rooms.set(p.room, []);
-      rooms.get(p.room).push(p.name);
+      rooms.get(p.room).push(p);
     }
     document.getElementById("conn").innerHTML = up.size
       ? `<span class="dot on"></span>Live on ${up.size} of ${BROKERS.length} boards`
@@ -133,11 +140,18 @@
       td.textContent = up.size ? "No open rooms right now. Start one: join PUBLIC, or pick a code below." : "Listening for players…";
       return;
     }
-    for (const [room, names] of list) {
+    for (const [room, ps] of list) {
+      const names = ps.map(p => p.name);
       const tr = tbody.insertRow();
       const a = tr.insertCell(); a.className = "room"; a.textContent = room;
       const b = tr.insertCell(); b.className = "count"; b.textContent = `${names.length} ${names.length === 1 ? "player" : "players"}`;
       const c = tr.insertCell(); c.className = "names"; c.textContent = names.sort().join(", ");
+      for (const p of ps) if (p.host) {
+        const s = document.createElement("div"); s.className = "badge";
+        s.textContent = `Hosting: ${p.host.name} (${p.host.players}/${p.host.max})${p.host.pw ? " 🔒" : ""}`;
+        s.title = `${p.name} is hosting a LAN game. Join the room, then open Multiplayer > LAN.`;
+        c.appendChild(document.createElement("br")); c.appendChild(s);
+      }
       const d = tr.insertCell(); const btn = document.createElement("a");
       btn.className = "btn"; btn.textContent = "Join"; btn.href = joinHref(room) + "?listed=1"; d.appendChild(btn);
     }
