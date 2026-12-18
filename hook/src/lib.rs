@@ -19,6 +19,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 mod proto;
+mod signal;
 use proto::*;
 
 // ---------------------------------------------------------------- FFI
@@ -104,6 +105,10 @@ struct Config {
     p2p: bool,
 }
 
+/// Room used when none is set: everyone with the mod and no room code meets here, like
+/// an internet lobby.
+const DEFAULT_ROOM: &str = "PUBLIC";
+
 fn load_config() -> Config {
     let mut c = Config {
         enabled: true,
@@ -138,6 +143,9 @@ fn load_config() -> Config {
     if let Ok(v) = std::env::var("M2ONLINE_ROOM") { c.room = v.to_ascii_uppercase(); }
     if let Ok(v) = std::env::var("M2ONLINE_NAME") { c.name = v; }
     if std::env::var("M2ONLINE_P2P").map(|v| v == "0").unwrap_or(false) { c.p2p = false; }
+    if c.room.is_empty() {
+        c.room = DEFAULT_ROOM.into();
+    }
     c
 }
 
@@ -148,22 +156,37 @@ fn verbose() -> bool { VERBOSE.load(Ordering::Relaxed) != 0 }
 // ---------------------------------------------------------------- tunnel state
 
 struct Peer {
+    id: u64,
     name: String,
     public: SocketAddrV4,
     lan: SocketAddrV4,
     direct: Option<SocketAddrV4>,
     direct_seen: Instant,
+    last_note: Instant,
+    warned: bool,
+}
+
+/// How players find each other.
+enum Mode {
+    /// Optional self-hosted relay: assigns addresses and forwards traffic when a direct
+    /// path fails.
+    Relay(SocketAddrV4),
+    /// Default, no server of our own: public MQTT brokers as a meeting point, public
+    /// STUN for our public address, and direct P2P only.
+    Serverless(&'static signal::Signal),
 }
 
 struct Net {
     sock: UdpSocket,
-    relay: SocketAddrV4,
+    mode: Mode,
     room: String,
     name: String,
     lan_ip: Ipv4Addr,
+    peer_id: u64,
     my_vip: AtomicU8,
     token: AtomicU32,
     secret: AtomicU32,
+    public: Mutex<Option<SocketAddrV4>>,
     peers: Mutex<HashMap<u8, Peer>>,
     /// (remote vip, remote port) -> loopback socket used to hand packets to the game
     injectors: Mutex<HashMap<(u8, u16), UdpSocket>>,
@@ -172,6 +195,12 @@ struct Net {
 }
 
 static NET: OnceLock<Option<&'static Net>> = OnceLock::new();
+
+fn resolve_v4(host: &str) -> Option<SocketAddrV4> {
+    host.to_socket_addrs()
+        .ok()
+        .and_then(|mut it| it.find_map(|a| match a { SocketAddr::V4(v) => Some(v), _ => None }))
+}
 
 fn net() -> Option<&'static Net> {
     *NET.get_or_init(|| {
@@ -182,20 +211,17 @@ fn net() -> Option<&'static Net> {
             log("disabled in m2online.ini; game runs as plain LAN");
             return None;
         }
-        if cfg.relay.is_empty() || cfg.room.is_empty() {
-            log("no relay/room set in m2online.ini; game runs as plain LAN");
-            return None;
-        }
-        let relay = match cfg
-            .relay
-            .to_socket_addrs()
-            .ok()
-            .and_then(|mut it| it.find_map(|a| match a { SocketAddr::V4(v) => Some(v), _ => None }))
-        {
-            Some(a) => a,
-            None => {
-                logf!("cannot resolve relay '{}'", cfg.relay);
-                return None;
+        let peer_id = signal::random_u64();
+        let mode = if cfg.relay.is_empty() {
+            let sig: &'static signal::Signal = Box::leak(Box::new(signal::Signal::new(&cfg.room)));
+            Mode::Serverless(sig)
+        } else {
+            match resolve_v4(&cfg.relay) {
+                Some(a) => Mode::Relay(a),
+                None => {
+                    logf!("cannot resolve relay '{}'", cfg.relay);
+                    return None;
+                }
             }
         };
         let sock = match UdpSocket::bind("0.0.0.0:0") {
@@ -206,29 +232,44 @@ fn net() -> Option<&'static Net> {
             }
         };
         let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
-        // Find our LAN address (the one used to reach the relay) for same-network peers.
+        // Our LAN address (the one with a route to the internet), for same-network peers.
+        let probe: SocketAddr = match &mode {
+            Mode::Relay(a) => SocketAddr::V4(*a),
+            Mode::Serverless(_) => "8.8.8.8:53".parse().unwrap(),
+        };
         let lan_ip = UdpSocket::bind("0.0.0.0:0")
-            .and_then(|s| { s.connect(relay)?; s.local_addr() })
+            .and_then(|s| { s.connect(probe)?; s.local_addr() })
             .ok()
             .and_then(|a| match a { SocketAddr::V4(v) => Some(*v.ip()), _ => None })
             .unwrap_or(Ipv4Addr::UNSPECIFIED);
+        let serverless = matches!(mode, Mode::Serverless(_));
         let n: &'static Net = Box::leak(Box::new(Net {
             sock,
-            relay,
+            mode,
             room: cfg.room.clone(),
             name: cfg.name.clone(),
             lan_ip,
-            my_vip: AtomicU8::new(0),
+            peer_id,
+            // Serverless: pick our own address now; clashes are settled as notes arrive.
+            my_vip: AtomicU8::new(if serverless { (peer_id % 250) as u8 + 1 } else { 0 }),
             token: AtomicU32::new(0),
-            secret: AtomicU32::new(0),
+            secret: AtomicU32::new(if serverless { signal::room_secret(&cfg.room) } else { 0 }),
+            public: Mutex::new(None),
             peers: Mutex::new(HashMap::new()),
             injectors: Mutex::new(HashMap::new()),
             inj_by_port: Mutex::new(HashMap::new()),
         }));
-        logf!(
-            "tunnel up: relay {} room {} name {} (local {}, lan {})",
-            relay, n.room, n.name, n.sock.local_addr().map(|a| a.to_string()).unwrap_or_default(), lan_ip
-        );
+        match &n.mode {
+            Mode::Relay(r) => logf!("online play via relay {r}, room {}, name {}", n.room, n.name),
+            Mode::Serverless(sig) => {
+                logf!(
+                    "online play (no server), room {}, name {}, address 10.77.0.{}",
+                    n.room, n.name, n.my_vip.load(Ordering::Relaxed)
+                );
+                sig.start();
+            }
+        }
+        logf!("tunnel socket {}, lan {}", n.sock.local_addr().map(|a| a.to_string()).unwrap_or_default(), lan_ip);
         std::thread::spawn(move || net_thread(n));
         Some(n)
     })
@@ -251,28 +292,44 @@ impl Net {
         let _ = self.sock.send_to(pkt, to);
     }
 
-    /// Send one game datagram to a peer, directly if we can, else through the relay.
+    fn relay(&self) -> Option<SocketAddrV4> {
+        match self.mode {
+            Mode::Relay(r) => Some(r),
+            Mode::Serverless(_) => None,
+        }
+    }
+
+    /// Send one game datagram to a peer, directly if we can, else through the relay
+    /// (when there is one).
     fn send_game(&self, dst_vip: u8, src_port: u16, dst_port: u16, payload: &[u8]) {
         let me = self.my_vip.load(Ordering::Relaxed);
         if me == 0 {
             return;
         }
         let direct = {
-            let peers = self.peers.lock().unwrap();
-            match peers.get(&dst_vip) {
-                Some(p) => p.direct.filter(|_| p.direct_seen.elapsed() < DIRECT_TIMEOUT),
+            let mut peers = self.peers.lock().unwrap();
+            match peers.get_mut(&dst_vip) {
+                Some(p) => {
+                    let d = p.direct.filter(|_| p.direct_seen.elapsed() < DIRECT_TIMEOUT);
+                    if d.is_none() && self.relay().is_none() && !p.warned && p.last_note.elapsed() > Duration::from_secs(10) {
+                        p.warned = true;
+                        logf!("no direct path to {} yet (both routers may be strict); still trying", p.name);
+                    }
+                    d
+                }
                 None => return,
             }
         };
-        match direct {
-            Some(addr) => {
+        match (direct, self.relay()) {
+            (Some(addr), _) => {
                 let pkt = enc_direct(self.secret.load(Ordering::Relaxed), me, src_port, dst_port, payload);
                 self.send_raw(&pkt, addr);
             }
-            None => {
+            (None, Some(relay)) => {
                 let pkt = enc_data(self.token.load(Ordering::Relaxed), dst_vip, src_port, dst_port, payload);
-                self.send_raw(&pkt, self.relay);
+                self.send_raw(&pkt, relay);
             }
+            (None, None) => {}
         }
     }
 
@@ -305,6 +362,7 @@ impl Net {
         let _ = sock.send_to(payload, SocketAddrV4::new(Ipv4Addr::LOCALHOST, dst_port));
     }
 
+    /// Relay mode: the relay sends the full member list.
     fn set_peers(&self, list: Vec<PeerInfo>) {
         let mut peers = self.peers.lock().unwrap();
         let me = self.my_vip.load(Ordering::Relaxed);
@@ -320,12 +378,76 @@ impl Net {
                     (None, Instant::now() - DIRECT_TIMEOUT)
                 }
             };
-            fresh.insert(p.vip, Peer { name: p.name, public: p.public, lan: p.lan, direct, direct_seen: seen });
+            fresh.insert(
+                p.vip,
+                Peer { id: 0, name: p.name, public: p.public, lan: p.lan, direct, direct_seen: seen, last_note: Instant::now(), warned: false },
+            );
         }
         for (vip, old) in peers.drain() {
             logf!("player left: {} = 10.77.0.{}", old.name, vip);
         }
         *peers = fresh;
+    }
+
+    /// Serverless mode: one player's note from the meeting board.
+    fn on_note(&self, a: signal::Announce) {
+        if a.id == self.peer_id || a.vip == 0 || a.vip == 255 {
+            return;
+        }
+        let mut peers = self.peers.lock().unwrap();
+        let me = self.my_vip.load(Ordering::Relaxed);
+        if a.vip == me && a.id < self.peer_id {
+            // Address clash: the player with the higher id moves.
+            let taken: Vec<u8> = peers.keys().copied().chain([a.vip]).collect();
+            let mut v = me;
+            while taken.contains(&v) {
+                v = (signal::random_u64() % 250) as u8 + 1;
+            }
+            self.my_vip.store(v, Ordering::Relaxed);
+            logf!("address 10.77.0.{me} was taken; now 10.77.0.{v}");
+        } else if a.vip == me {
+            return; // they will move
+        }
+        // Same player under an old address?
+        let stale: Vec<u8> = peers.iter().filter(|(v, p)| p.id == a.id && **v != a.vip).map(|(v, _)| *v).collect();
+        for v in stale {
+            peers.remove(&v);
+        }
+        match peers.get_mut(&a.vip) {
+            Some(p) if p.id == a.id => {
+                p.public = a.public;
+                p.lan = a.lan;
+                p.name = a.name;
+                p.last_note = Instant::now();
+            }
+            _ => {
+                logf!("player found: {} = 10.77.0.{} (public {}, lan {})", a.name, a.vip, a.public, a.lan);
+                peers.insert(
+                    a.vip,
+                    Peer {
+                        id: a.id,
+                        name: a.name,
+                        public: a.public,
+                        lan: a.lan,
+                        direct: None,
+                        direct_seen: Instant::now() - DIRECT_TIMEOUT,
+                        last_note: Instant::now(),
+                        warned: false,
+                    },
+                );
+            }
+        }
+    }
+
+    fn expire_peers(&self) {
+        let mut peers = self.peers.lock().unwrap();
+        peers.retain(|v, p| {
+            let alive = p.last_note.elapsed() < PEER_TIMEOUT || p.direct_seen.elapsed() < DIRECT_TIMEOUT;
+            if !alive {
+                logf!("player left: {} = 10.77.0.{}", p.name, v);
+            }
+            alive
+        });
     }
 
     fn mark_direct(&self, vip: u8, from: SocketAddrV4) {
@@ -336,56 +458,105 @@ impl Net {
             }
             p.direct = Some(from);
             p.direct_seen = Instant::now();
+            p.warned = false;
+        }
+    }
+
+    fn punch_all(&self) {
+        if P2P.load(Ordering::Relaxed) == 0 {
+            return;
+        }
+        let me = self.my_vip.load(Ordering::Relaxed);
+        let secret = self.secret.load(Ordering::Relaxed);
+        let targets: Vec<(u8, Vec<SocketAddrV4>)> = self
+            .peers
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(v, p)| {
+                let mut t = Vec::new();
+                match p.direct.filter(|_| p.direct_seen.elapsed() < DIRECT_TIMEOUT) {
+                    Some(d) => t.push(d),
+                    None => {
+                        for a in [p.public, p.lan] {
+                            if !a.ip().is_unspecified() && a.port() != 0 && !t.contains(&a) {
+                                t.push(a);
+                            }
+                        }
+                    }
+                }
+                (*v, t)
+            })
+            .collect();
+        for (v, addrs) in targets {
+            let pkt = enc_punch(PUNCH, secret, me, v);
+            for a in addrs {
+                self.send_raw(&pkt, a);
+            }
         }
     }
 }
 
 const DIRECT_TIMEOUT: Duration = Duration::from_secs(6);
+const PEER_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn net_thread(n: &'static Net) {
     let mut buf = [0u8; 4096];
     let mut last_tick = Instant::now() - Duration::from_secs(10);
     let mut last_relay_reply = Instant::now();
     let mut joined_logged = false;
+    // Serverless bookkeeping
+    let stun: Vec<SocketAddrV4> = match n.mode {
+        Mode::Serverless(_) => signal::STUN_SERVERS.iter().filter_map(|s| resolve_v4(s)).collect(),
+        Mode::Relay(_) => Vec::new(),
+    };
+    let mut stun_seen: HashMap<SocketAddrV4, SocketAddrV4> = HashMap::new();
+    let mut last_stun = Instant::now() - Duration::from_secs(60);
+    let mut nat_warned = false;
     loop {
+        if let Mode::Serverless(sig) = n.mode {
+            for note in sig.take_inbox() {
+                if let Some(a) = signal::dec_announce(&note) {
+                    n.on_note(a);
+                }
+            }
+        }
         if last_tick.elapsed() >= Duration::from_millis(1000) {
             last_tick = Instant::now();
-            let me = n.my_vip.load(Ordering::Relaxed);
-            if me == 0 || last_relay_reply.elapsed() > Duration::from_secs(15) {
-                if me != 0 {
-                    log("relay silent for 15s, rejoining");
-                    n.my_vip.store(0, Ordering::Relaxed);
-                }
-                n.send_raw(&enc_join(&n.room, &n.name, SocketAddrV4::new(n.lan_ip, local_port(&n.sock))), n.relay);
-                joined_logged = false;
-            } else {
-                n.send_raw(&enc_keepalive(n.token.load(Ordering::Relaxed)), n.relay);
-                let secret = n.secret.load(Ordering::Relaxed);
-                let targets: Vec<(u8, Vec<SocketAddrV4>)> = n
-                    .peers
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(|(v, p)| {
-                        let mut t = Vec::new();
-                        match p.direct.filter(|_| p.direct_seen.elapsed() < DIRECT_TIMEOUT) {
-                            Some(d) => t.push(d),
-                            None => {
-                                t.push(p.public);
-                                if p.lan.ip() != &Ipv4Addr::UNSPECIFIED && p.lan != p.public {
-                                    t.push(p.lan);
-                                }
-                            }
+            match n.mode {
+                Mode::Relay(relay) => {
+                    let me = n.my_vip.load(Ordering::Relaxed);
+                    if me == 0 || last_relay_reply.elapsed() > Duration::from_secs(15) {
+                        if me != 0 {
+                            log("relay silent for 15s, rejoining");
+                            n.my_vip.store(0, Ordering::Relaxed);
                         }
-                        (*v, t)
-                    })
-                    .collect();
-                let targets = if P2P.load(Ordering::Relaxed) == 0 { Vec::new() } else { targets };
-                for (v, addrs) in targets {
-                    let pkt = enc_punch(PUNCH, secret, me, v);
-                    for a in addrs {
-                        n.send_raw(&pkt, a);
+                        n.send_raw(&enc_join(&n.room, &n.name, SocketAddrV4::new(n.lan_ip, local_port(&n.sock))), relay);
+                        joined_logged = false;
+                    } else {
+                        n.send_raw(&enc_keepalive(n.token.load(Ordering::Relaxed)), relay);
+                        n.punch_all();
                     }
+                }
+                Mode::Serverless(sig) => {
+                    let have_public = n.public.lock().unwrap().is_some();
+                    let every = if have_public { 25 } else { 2 };
+                    if last_stun.elapsed() >= Duration::from_secs(every) {
+                        last_stun = Instant::now();
+                        for s in &stun {
+                            n.send_raw(&signal::stun_request(), *s);
+                        }
+                    }
+                    let public = n.public.lock().unwrap().unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+                    sig.set_announce(signal::enc_announce(&signal::Announce {
+                        id: n.peer_id,
+                        vip: n.my_vip.load(Ordering::Relaxed),
+                        public,
+                        lan: SocketAddrV4::new(n.lan_ip, local_port(&n.sock)),
+                        name: n.name.clone(),
+                    }));
+                    n.expire_peers();
+                    n.punch_all();
                 }
             }
         }
@@ -398,12 +569,29 @@ fn net_thread(n: &'static Net) {
         if pkt.is_empty() {
             continue;
         }
+        if signal::is_stun_response(pkt) {
+            if let Some(mapped) = signal::stun_mapped(pkt) {
+                stun_seen.insert(from, mapped);
+                let mut cur = n.public.lock().unwrap();
+                if *cur != Some(mapped) {
+                    logf!("public address (from STUN {from}): {mapped}");
+                    *cur = Some(mapped);
+                }
+                let ports: Vec<u16> = stun_seen.values().map(|a| a.port()).collect();
+                if !nat_warned && ports.len() >= 2 && ports.iter().any(|p| *p != ports[0]) {
+                    nat_warned = true;
+                    log("warning: this router changes ports per destination (symmetric NAT); direct connections may fail with some players");
+                }
+            }
+            continue;
+        }
         let secret = n.secret.load(Ordering::Relaxed);
-        if from == n.relay {
+        let from_relay = n.relay() == Some(from);
+        if from_relay {
             last_relay_reply = Instant::now();
         }
         match pkt[0] {
-            WELCOME if from == n.relay => {
+            WELCOME if from_relay => {
                 if let Some(w) = dec_welcome(pkt) {
                     n.my_vip.store(w.vip, Ordering::Relaxed);
                     n.token.store(w.token, Ordering::Relaxed);
@@ -415,19 +603,19 @@ fn net_thread(n: &'static Net) {
                     n.set_peers(w.peers);
                 }
             }
-            PEERS if from == n.relay => {
+            PEERS if from_relay => {
                 if let Some(list) = dec_peers(&pkt[1..]) {
                     n.set_peers(list);
                 }
             }
-            ERROR if from == n.relay => {
+            ERROR if from_relay => {
                 let msg = String::from_utf8_lossy(&pkt[1..]).to_string();
                 logf!("relay says: {msg}");
                 if msg.starts_with("rejoin") {
                     n.my_vip.store(0, Ordering::Relaxed);
                 }
             }
-            DATA_IN if from == n.relay => {
+            DATA_IN if from_relay => {
                 if let Some((src_vip, sp, dp, payload)) = dec_game(&pkt[1..]) {
                     n.deliver(src_vip, sp, dp, payload);
                 }

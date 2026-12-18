@@ -1,7 +1,7 @@
-// m2online installer for Majesty 2 Collection (Bun, compiled to a single .exe).
+// m2online installer for Majesty 2, any edition (Bun, compiled to a single .exe).
 // It only adds the mod's own files to the player's existing install:
 //   dinput8.dll      the online-play hook (a pass-through proxy for the system dinput8.dll)
-//   m2online.ini     relay address, room code and player name
+//   m2online.ini     room code, player name (and an optional relay address)
 // Any dinput8.dll that was already there is kept as dinput8.dll.m2online-backup and put
 // back on uninstall. No game files are modified or shipped.
 //
@@ -9,14 +9,13 @@
 //   M2OnlineSetup.exe install [--dir D] [--relay host:port] [--room CODE] [--name NAME]
 //   M2OnlineSetup.exe uninstall [--dir D]
 
-import { existsSync, readFileSync, writeFileSync, copyFileSync, renameSync, unlinkSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync, renameSync, unlinkSync, readdirSync } from "node:fs";
+import { join, dirname } from "node:path";
 // Embedded into the compiled exe by `bun build --compile`.
 import hookPath from "../hook/target/i686-pc-windows-msvc/release/m2online.dll" with { type: "file" };
 
-const VERSION = "0.1.0";
-const DEFAULT_RELAY = process.env.M2ONLINE_DEFAULT_RELAY ?? ""; // baked in at build time
-const GAME_FOLDER = "Majesty 2 Collection";
+const VERSION = "0.2.0";
+const DEFAULT_RELAY = process.env.M2ONLINE_DEFAULT_RELAY ?? ""; // optional, baked in at build time
 const MARKER = "m2online"; // our DLL contains this string; used to recognise our own file
 
 const args = process.argv.slice(2);
@@ -33,8 +32,20 @@ function steamRoots(): string[] {
   return [...new Set(roots)];
 }
 
+const isGameDir = (d: string) => !!d && existsSync(join(d, "Majesty2.exe")) && existsSync(join(d, "net.dll"));
+
+function regValues(key: string, recursive = false): string {
+  const r = Bun.spawnSync(["reg", "query", key, ...(recursive ? ["/s"] : [])]);
+  return r.stdout.toString();
+}
+
+/// Finds Majesty 2 installs: Steam (any library, either Steam edition), GOG, retail and
+/// other installers that register an uninstall entry, plus the usual folders.
 function findGameDirs(): string[] {
   const found = new Set<string>();
+  const add = (d: string) => { d = d.trim().replace(/[\\/]+$/, ""); if (isGameDir(d)) found.add(d); };
+
+  // Steam: every library, every folder under steamapps\common that has Majesty2.exe
   for (const root of steamRoots()) {
     const libs = [root];
     const vdf = join(root, "steamapps", "libraryfolders.vdf");
@@ -42,14 +53,52 @@ function findGameDirs(): string[] {
       for (const m of readFileSync(vdf, "utf8").matchAll(/"path"\s+"([^"]+)"/g)) libs.push(m[1]!.replace(/\\\\/g, "\\"));
     }
     for (const lib of libs) {
-      const d = join(lib, "steamapps", "common", GAME_FOLDER);
-      if (existsSync(join(d, "Majesty2.exe"))) found.add(d);
+      const common = join(lib, "steamapps", "common");
+      if (!existsSync(common)) continue;
+      for (const sub of readdirSync(common)) if (/majesty/i.test(sub)) add(join(common, sub));
     }
   }
-  if (existsSync(join(process.cwd(), "Majesty2.exe"))) found.add(process.cwd());
+  // GOG Galaxy / GOG offline installers
+  for (const key of ["HKLM\\SOFTWARE\\WOW6432Node\\GOG.com\\Games", "HKLM\\SOFTWARE\\GOG.com\\Games"]) {
+    const out = regValues(key, true);
+    for (const block of out.split(/\r?\n\r?\n/)) {
+      if (!/majesty\s*2/i.test(block)) continue;
+      for (const m of block.matchAll(/^\s*(?:path|exe|workingDir)\s+REG_SZ\s+(.+)$/gim)) add(m[1]!.replace(/\\[^\\]*\.exe$/i, ""));
+    }
+  }
+  // Anything with an uninstall entry (retail discs, other stores, repacks)
+  for (const key of [
+    "HKLM\\SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+    "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall",
+  ]) {
+    for (const block of regValues(key, true).split(/\r?\n\r?\n/)) {
+      if (!/DisplayName\s+REG_SZ\s+.*majesty\s*2/i.test(block)) continue;
+      const loc = block.match(/InstallLocation\s+REG_SZ\s+(.+)/i);
+      if (loc) add(loc[1]!);
+    }
+  }
+  // Usual folders, and wherever the installer itself was started from
+  for (const base of [process.env["ProgramFiles(x86)"], process.env.ProgramFiles, "C:\\Games", "D:\\Games", "C:\\GOG Games", "D:\\GOG Games"]) {
+    if (!base || !existsSync(base)) continue;
+    for (const sub of ["Majesty 2", "Majesty 2 Collection", "Paradox Interactive\\Majesty 2", "1C Company\\Majesty 2"]) add(join(base, sub));
+  }
+  add(process.cwd());
+  add(dirname(process.execPath));
   return [...found];
 }
 
+/// Windows folder picker, for installs we couldn't find.
+function browseForFolder(): string {
+  const ps = [
+    "Add-Type -AssemblyName System.Windows.Forms;",
+    "$d = New-Object System.Windows.Forms.FolderBrowserDialog;",
+    "$d.Description = 'Select your Majesty 2 folder (the one that contains Majesty2.exe)';",
+    "if ($d.ShowDialog() -eq 'OK') { $d.SelectedPath }",
+  ].join(" ");
+  const r = Bun.spawnSync(["powershell", "-NoProfile", "-STA", "-Command", ps]);
+  return r.stdout.toString().trim();
+}
 function isOurs(file: string) {
   return existsSync(file) && readFileSync(file).includes(Buffer.from(MARKER));
 }
@@ -65,12 +114,13 @@ function readIni(dir: string): Record<string, string> {
 
 function writeIni(dir: string, cfg: { relay: string; room: string; name: string }) {
   const text = [
-    "# Majesty 2 online play (m2online). Everyone who wants to play together uses the",
-    "# same relay and the same room code, then uses Multiplayer > LAN in the game.",
+    "# Majesty 2 online play (m2online). Everyone with the same room code sees each",
+    "# other's games under Multiplayer > LAN. Room PUBLIC is the open lobby.",
+    "# No server is needed. Optional: relay=host:port to use your own relay server.",
     `relay=${cfg.relay}`,
     `room=${cfg.room}`,
     `name=${cfg.name}`,
-    "# set enabled=0 to play plain LAN without the online relay",
+    "# set enabled=0 to play plain LAN only",
     "enabled=1",
     "verbose=0",
     "",
@@ -90,15 +140,17 @@ function randomRoom() {
 
 function pickDir(): string {
   const d = flag("dir");
-  if (d) { if (!existsSync(join(d, "Majesty2.exe"))) throw new Error(`Majesty2.exe not found in ${d}`); return d; }
+  if (d) { if (!isGameDir(d)) throw new Error(`Majesty2.exe and net.dll not found in ${d}`); return d; }
   const dirs = findGameDirs();
   if (dirs.length === 1) return dirs[0]!;
   if (dirs.length > 1) {
     dirs.forEach((x, i) => console.log(`  ${i + 1}) ${x}`));
     return dirs[Number(ask("Which install", "1")) - 1] ?? dirs[0]!;
   }
-  const manual = ask("Could not find Majesty 2 Collection. Paste the folder that contains Majesty2.exe");
-  if (!existsSync(join(manual, "Majesty2.exe"))) throw new Error(`Majesty2.exe not found in ${manual}`);
+  console.log("Could not find Majesty 2 automatically. Pick the folder that contains Majesty2.exe.");
+  let manual = browseForFolder();
+  if (!manual) manual = ask("Or paste the folder path here");
+  if (!isGameDir(manual)) throw new Error(`Majesty2.exe and net.dll not found in ${manual}`);
   return manual;
 }
 
@@ -111,11 +163,12 @@ async function install(dir: string, interactive: boolean) {
   if (gameRunning()) throw new Error("Majesty 2 is running. Close it and try again.");
   const old = readIni(dir);
   const cfg = {
-    relay: flag("relay") ?? (interactive ? ask("Relay server (host:port)", old.relay || DEFAULT_RELAY) : old.relay || DEFAULT_RELAY),
-    room: (flag("room") ?? (interactive ? ask("Room code (share it with your friends)", old.room || randomRoom()) : old.room || randomRoom())).toUpperCase(),
+    relay: flag("relay") ?? old.relay ?? DEFAULT_RELAY,
+    room: (flag("room") ?? (interactive
+      ? ask("Room code (PUBLIC = open lobby; type any code, e.g. " + randomRoom() + ", to play only with friends who use it)", old.room || "PUBLIC")
+      : old.room || "PUBLIC")).toUpperCase(),
     name: flag("name") ?? (interactive ? ask("Your player name", old.name || process.env.USERNAME || "Player") : old.name || process.env.USERNAME || "Player"),
   };
-  if (!cfg.relay) throw new Error("A relay server address is required (host:port).");
 
   const target = join(dir, "dinput8.dll");
   const backup = target + ".m2online-backup";
@@ -126,9 +179,10 @@ async function install(dir: string, interactive: boolean) {
   writeFileSync(target, new Uint8Array(await Bun.file(hookPath).arrayBuffer()));
   writeIni(dir, cfg);
   console.log(`\nInstalled m2online ${VERSION} into ${dir}`);
-  console.log(`  relay: ${cfg.relay}\n  room:  ${cfg.room}\n  name:  ${cfg.name}`);
-  console.log("\nStart the game normally (Steam is fine), go to Multiplayer > LAN, and host or join.");
-  console.log("Everyone in the same room code shows up as if they were on your LAN.");
+  console.log(`  room:  ${cfg.room}\n  name:  ${cfg.name}${cfg.relay ? `\n  relay: ${cfg.relay}` : ""}`);
+  console.log("\nStart the game normally, go to Multiplayer > LAN, and host or join.");
+  console.log("Everyone with the same room code shows up as if they were on your LAN. No ports to open.");
+  console.log("Run this setup again any time to change room or name, or to uninstall.");
 }
 
 function uninstall(dir: string) {

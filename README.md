@@ -1,47 +1,59 @@
-# m2online: online play for Majesty 2 Collection
+# m2online: online play for Majesty 2
 
-Online multiplayer for your own copy of Majesty 2. The game's built-in LAN mode gets
-carried over the internet. Players connect peer to peer when their routers allow it, and
-fall back to a relay server when they don't, the same model GTA Online uses.
+Online multiplayer for your own copy of Majesty 2 (Steam, GOG, retail or any other
+edition). The game's built-in LAN mode gets carried over the internet, peer to peer.
+There's no server to run and no ports to open.
 
-No game files are changed or shipped. The installer adds two files to your install:
-`dinput8.dll` (the hook) and `m2online.ini` (settings). Uninstall removes them.
-
-## How it works
-
-- `hook/` (Rust, 32-bit DLL). Windows loads it as `dinput8.dll` next to `Majesty2.exe`, and it
-  forwards every DirectInput call to the real system DLL. On load it patches `net.dll`'s
-  Winsock imports (`sendto`, `recvfrom`, `bind`, `GetAdaptersInfo`):
-  - Every player in a room gets a virtual address `10.77.0.N`. The game is told that this is
-    its IP address.
-  - LAN broadcasts (game discovery) go to everyone in the room.
-  - Packets to `10.77.0.N` are sent straight to that player over a hole-punched UDP path, or
-    through the relay when no direct path works.
-  - Incoming packets are handed to the game on loopback, and the sender address is
-    rewritten to the player's `10.77.0.N`.
-- `relay/relay.ts` (Bun). Handles rooms, gives out virtual addresses, shares player
-  endpoints so peers can hole-punch, and forwards packets when needed. Uses one UDP port
-  (default 27777).
-- `installer/installer.ts` (Bun, compiled into `M2OnlineSetup.exe`). Finds the Steam install,
-  backs up any existing `dinput8.dll`, and installs, reconfigures or uninstalls the mod.
-- `tester/`. Simulates two players against the hook DLL to test the tunnel without the game.
+No game files are changed or included. The installer adds two files to your install:
+`dinput8.dll` (the hook) and `m2online.ini` (settings). Uninstall removes them again.
 
 ## Playing
 
-1. Someone runs the relay on a machine everyone can reach: `m2online-relay-linux` or
-   `m2online-relay.exe` (or `bun relay/relay.ts`). Open UDP port 27777.
-2. Every player runs `M2OnlineSetup.exe` and enters the relay address (`host:27777`), the
-   same room code, and a name.
-3. Start the game normally, open Multiplayer > LAN, then host or join.
+1. Download `M2OnlineSetup.exe` from [Releases](../../releases) and run it. It finds your
+   Majesty 2 install, or asks you to point at the folder that has `Majesty2.exe`.
+2. Pick a room code. `PUBLIC` is the open lobby. Any other code (for example `K7QX2M`) is
+   private to the friends you share it with.
+3. Start the game the usual way, open Multiplayer > LAN, then host or join.
+
+Run the setup again to change your room or name, or to uninstall. Windows SmartScreen
+may warn because the exe isn't code-signed: click "More info" > "Run anyway".
 
 If something goes wrong, `m2online.log` in the game folder says what happened. Set
 `verbose=1` in `m2online.ini` for a packet-level log.
 
+## How it works
+
+- **Hook** (`hook/`, Rust, 32-bit DLL). Windows loads it as `dinput8.dll` next to
+  `Majesty2.exe`, and it passes every DirectInput call through to the real system DLL. It
+  patches the Winsock imports of the game's `net.dll` (`sendto`, `recvfrom`, `bind`,
+  `GetAdaptersInfo`):
+  - Each player gets a virtual LAN address `10.77.0.N`, and the game is told that this is
+    its IP.
+  - LAN broadcasts (the game list) go to everyone in the room.
+  - Packets to `10.77.0.N` go straight to that player over a hole-punched UDP path.
+  - Incoming packets reach the game on loopback, with the sender rewritten to
+    `10.77.0.N`.
+- **Finding each other** (`hook/src/signal.rs`). Public STUN servers tell each player its
+  public address. Free public MQTT brokers (HiveMQ, EMQX, Mosquitto, all used at once)
+  serve as a bulletin board. Each player posts an encrypted note with its address, under
+  a topic derived from the room code. Only players with the same room code can read the
+  notes, and game traffic never goes through the brokers.
+- **Optional relay** (`relay/relay.ts`, Bun). If two players' routers are both strict
+  (symmetric NAT, which some VPNs such as Cloudflare WARP cause), a direct path may not
+  form. Anyone can then run the relay on a reachable machine and set `relay=host:27777`
+  in `m2online.ini`. Players then go direct where possible and through the relay
+  otherwise.
+- **Installer** (`installer/installer.ts`, Bun, compiled into `M2OnlineSetup.exe`). It
+  finds Steam (every library), GOG and registered installs, backs up any existing
+  `dinput8.dll`, and installs, reconfigures or uninstalls the mod.
+- **Tester** (`tester/`). Simulates two players against the hook DLL, so the tunnel can
+  be tested without the game.
+
 ## Building
 
 ```
-cd hook && cargo build --release            # needs: rustup target add i686-pc-windows-msvc
+cd hook && cargo build --release      # needs: rustup target add i686-pc-windows-msvc
+cd hook && cargo test
 cd installer && bun build --compile --target=bun-windows-x64 installer.ts --outfile ../dist/M2OnlineSetup.exe
 cd relay && bun build --compile --target=bun-linux-x64 relay.ts --outfile ../dist/m2online-relay-linux
 ```
-To bake in a default relay, set `M2ONLINE_DEFAULT_RELAY=host:port` when building the installer.
