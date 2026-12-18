@@ -14,7 +14,7 @@ import { join, dirname } from "node:path";
 // Embedded into the compiled exe by `bun build --compile`.
 import hookPath from "../hook/target/i686-pc-windows-msvc/release/m2online.dll" with { type: "file" };
 
-const VERSION = "0.2.0";
+const VERSION = "0.3.0";
 const DEFAULT_RELAY = process.env.M2ONLINE_DEFAULT_RELAY ?? ""; // optional, baked in at build time
 const MARKER = "m2online"; // our DLL contains this string; used to recognise our own file
 
@@ -112,7 +112,7 @@ function readIni(dir: string): Record<string, string> {
   return out;
 }
 
-function writeIni(dir: string, cfg: { relay: string; room: string; name: string }) {
+function writeIni(dir: string, cfg: { relay: string; room: string; name: string; listed?: string }) {
   const text = [
     "# Majesty 2 online play (m2online). Everyone with the same room code sees each",
     "# other's games under Multiplayer > LAN. Room PUBLIC is the open lobby.",
@@ -120,6 +120,8 @@ function writeIni(dir: string, cfg: { relay: string; room: string; name: string 
     `relay=${cfg.relay}`,
     `room=${cfg.room}`,
     `name=${cfg.name}`,
+    "# listed=1 shows your room in the server browser (PUBLIC is always listed)",
+    `listed=${cfg.listed ?? ""}`,
     "# set enabled=0 to play plain LAN only",
     "enabled=1",
     "verbose=0",
@@ -177,12 +179,49 @@ async function install(dir: string, interactive: boolean) {
     console.log(`Kept your existing dinput8.dll as ${backup}`);
   }
   writeFileSync(target, new Uint8Array(await Bun.file(hookPath).arrayBuffer()));
-  writeIni(dir, cfg);
+  writeIni(dir, { ...cfg, listed: old.listed });
+  registerJoinLinks(dir);
   console.log(`\nInstalled m2online ${VERSION} into ${dir}`);
   console.log(`  room:  ${cfg.room}\n  name:  ${cfg.name}${cfg.relay ? `\n  relay: ${cfg.relay}` : ""}`);
   console.log("\nStart the game normally, go to Multiplayer > LAN, and host or join.");
   console.log("Everyone with the same room code shows up as if they were on your LAN. No ports to open.");
+  console.log("Server browser: https://syenar.github.io/m2online/ (its Join buttons now work on this PC).");
   console.log("Run this setup again any time to change room or name, or to uninstall.");
+}
+
+// ------------------------------------------------------------------ server browser links
+// The server browser's Join buttons are m2online://join/ROOM links. They run a small
+// script in the game folder that sets the room in m2online.ini and starts the game.
+
+const JOIN_SCRIPT = "m2online-join.ps1";
+
+const joinScript = (dir: string) => `# m2online: handles m2online://join/ROOM links from the server browser.
+param([string]$Link)
+$dir = '${dir.replace(/'/g, "''")}'
+Add-Type -AssemblyName System.Windows.Forms
+if ($Link -notmatch '^m2online://join/([A-Za-z0-9_-]{1,16})/?(\\?listed=1)?$') {
+  [System.Windows.Forms.MessageBox]::Show("Not a valid m2online link: $Link", "m2online") | Out-Null; exit 1
+}
+$room = $Matches[1].ToUpper(); $listed = [bool]$Matches[2]
+if (Get-Process Majesty2 -ErrorAction SilentlyContinue) {
+  [System.Windows.Forms.MessageBox]::Show("Close Majesty 2 first, then click Join again.", "m2online") | Out-Null; exit 1
+}
+$ini = Join-Path $dir 'm2online.ini'
+$lines = if (Test-Path $ini) { @(Get-Content $ini) } else { @() }
+$lines = @($lines | Where-Object { $_ -notmatch '^\\s*(room|listed)\\s*=' })
+$lines += "room=$room"
+$lines += "listed=$(if ($listed -or $room -eq 'PUBLIC') { 1 } else { '' })"
+Set-Content -Path $ini -Value $lines
+Start-Process -FilePath (Join-Path $dir 'Majesty2.exe') -WorkingDirectory $dir
+`;
+
+function registerJoinLinks(dir: string) {
+  writeFileSync(join(dir, JOIN_SCRIPT), joinScript(dir));
+  const base = "HKCU\\Software\\Classes\\m2online";
+  const cmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "${join(dir, JOIN_SCRIPT)}" "%1"`;
+  Bun.spawnSync(["reg", "add", base, "/ve", "/d", "URL:m2online", "/f"]);
+  Bun.spawnSync(["reg", "add", base, "/v", "URL Protocol", "/d", "", "/f"]);
+  Bun.spawnSync(["reg", "add", `${base}\\shell\\open\\command`, "/ve", "/d", cmd, "/f"]);
 }
 
 function uninstall(dir: string) {
@@ -191,7 +230,8 @@ function uninstall(dir: string) {
   const backup = target + ".m2online-backup";
   if (isOurs(target)) unlinkSync(target);
   if (existsSync(backup)) renameSync(backup, target);
-  for (const f of ["m2online.ini", "m2online.log"]) if (existsSync(join(dir, f))) unlinkSync(join(dir, f));
+  for (const f of ["m2online.ini", "m2online.log", JOIN_SCRIPT]) if (existsSync(join(dir, f))) unlinkSync(join(dir, f));
+  Bun.spawnSync(["reg", "delete", "HKCU\\Software\\Classes\\m2online", "/f"]);
   console.log(`Removed m2online from ${dir}. The game is back to stock.`);
 }
 

@@ -48,7 +48,8 @@ fn main() {
         let start = Instant::now();
         let mut last = Instant::now() - Duration::from_secs(5);
         let mut buf = [0u8; 1500];
-        while start.elapsed() < Duration::from_secs(40) {
+        let secs: u64 = std::env::var("M2ONLINE_TEST_SECS").ok().and_then(|v| v.parse().ok()).unwrap_or(40);
+        while start.elapsed() < Duration::from_secs(secs) {
             if mode == "host" && last.elapsed() > Duration::from_secs(1) {
                 last = Instant::now();
                 let m = b"HELLO from host";

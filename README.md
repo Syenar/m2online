@@ -15,6 +15,11 @@ No game files are changed or included. The installer adds two files to your inst
    private to the friends you share it with.
 3. Start the game the usual way, open Multiplayer > LAN, then host or join.
 
+**Server browser:** [syenar.github.io/m2online](https://syenar.github.io/m2online/) lists open
+rooms and who's in them, live. Click Join and the game starts in that room. The open lobby
+`PUBLIC` is always listed. A private room is listed only if you add `listed=1` to
+`m2online.ini`.
+
 Run the setup again to change your room or name, or to uninstall. Windows SmartScreen
 may warn because the exe isn't code-signed: click "More info" > "Run anyway".
 
@@ -38,6 +43,10 @@ If something goes wrong, `m2online.log` in the game folder says what happened. S
   serve as a bulletin board. Each player posts an encrypted note with its address, under
   a topic derived from the room code. Only players with the same room code can read the
   notes, and game traffic never goes through the brokers.
+- **Server browser** (`docs/index.html`, served by GitHub Pages). Each player also posts a
+  small plain note (name, room if listed, player count) to a shared lobby topic. The page
+  reads it over MQTT-over-WebSocket. Its Join buttons are `m2online://join/ROOM` links,
+  which the installer registers. They set the room in `m2online.ini` and start the game.
 - **Optional relay** (`relay/relay.ts`, Bun). If two players' routers are both strict
   (symmetric NAT, which some VPNs such as Cloudflare WARP cause), a direct path may not
   form. Anyone can then run the relay on a reachable machine and set `relay=host:27777`

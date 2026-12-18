@@ -100,7 +100,37 @@ pub struct Signal {
     cipher: ChaCha20Poly1305,
     outbox: Mutex<Option<Vec<u8>>>,
     inbox: Mutex<Vec<Vec<u8>>>,
+    lobby: Mutex<Option<Vec<u8>>>,
     brokers_up: AtomicU64,
+}
+
+/// Shared, unencrypted topic the server browser reads. Only what the player chose to
+/// make public goes here: name, open room code (never a private one), player count.
+pub const LOBBY_TOPIC: &str = "m2online/v1/lobby";
+
+fn json_str(s: &str) -> String {
+    let mut o = String::from("\"");
+    for c in s.chars().take(32) {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            c if (c as u32) < 0x20 => {}
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+/// The presence note for the server browser.
+pub fn lobby_json(id: u64, name: &str, room: Option<&str>, players: usize, version: &str) -> String {
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    format!(
+        "{{\"v\":1,\"id\":\"{id:016x}\",\"name\":{},\"room\":{},\"players\":{players},\"ver\":{},\"t\":{t}}}",
+        json_str(name),
+        room.map(json_str).unwrap_or_else(|| "null".into()),
+        json_str(version)
+    )
 }
 
 impl Signal {
@@ -113,6 +143,7 @@ impl Signal {
             cipher: ChaCha20Poly1305::new(Key::from_slice(&k)),
             outbox: Mutex::new(None),
             inbox: Mutex::new(Vec::new()),
+            lobby: Mutex::new(None),
             brokers_up: AtomicU64::new(0),
         }
     }
@@ -126,6 +157,11 @@ impl Signal {
     /// Set the note we keep posting.
     pub fn set_announce(&self, plain: Vec<u8>) {
         *self.outbox.lock().unwrap() = Some(plain);
+    }
+
+    /// Set the presence note shown in the server browser (None = not listed).
+    pub fn set_lobby(&self, note: Option<Vec<u8>>) {
+        *self.lobby.lock().unwrap() = note;
     }
 
     /// Notes from others (decrypted), since the last call.
@@ -271,6 +307,7 @@ fn broker_session(sig: &'static Signal, host: &str) -> std::io::Result<()> {
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut last_pub = Instant::now() - Duration::from_secs(60);
+    let mut last_lobby = Instant::now() - Duration::from_secs(60);
     let mut last_rx = Instant::now();
     let mut connected = false;
     let result = loop {
@@ -280,6 +317,13 @@ fn broker_session(sig: &'static Signal, host: &str) -> std::io::Result<()> {
             match note {
                 Some(plain) => s.write_all(&mqtt_publish(&sig.topic, &sig.seal(&plain)))?,
                 None => s.write_all(&[0xc0, 0])?, // PINGREQ
+            }
+        }
+        if last_lobby.elapsed() >= Duration::from_secs(10) {
+            last_lobby = Instant::now();
+            let note = sig.lobby.lock().unwrap().clone();
+            if let Some(note) = note {
+                s.write_all(&mqtt_publish(LOBBY_TOPIC, &note))?;
             }
         }
         match s.read(&mut chunk) {
@@ -373,6 +417,14 @@ pub fn stun_mapped(p: &[u8]) -> Option<SocketAddrV4> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lobby_note_is_escaped_json() {
+        let j = lobby_json(1, "Sam \"the\" \\king\n", Some("PUBLIC"), 2, "0.3.0");
+        assert!(j.contains(r#""name":"Sam \"the\" \\king""#), "{j}");
+        assert!(j.contains(r#""room":"PUBLIC""#) && j.contains(r#""players":2"#));
+        assert!(lobby_json(1, "x", None, 0, "0.3.0").contains(r#""room":null"#));
+    }
 
     #[test]
     fn announce_round_trip() {

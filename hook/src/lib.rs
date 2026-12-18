@@ -103,6 +103,8 @@ struct Config {
     name: String,
     verbose: bool,
     p2p: bool,
+    /// Show this room (code + player names) in the server browser.
+    listed: Option<bool>,
 }
 
 /// Room used when none is set: everyone with the mod and no room code meets here, like
@@ -117,6 +119,7 @@ fn load_config() -> Config {
         name: std::env::var("USERNAME").unwrap_or_else(|_| "Player".into()),
         verbose: false,
         p2p: true,
+        listed: None,
     };
     if let Ok(text) = std::fs::read_to_string(game_dir().join("m2online.ini")) {
         for line in text.lines() {
@@ -133,6 +136,7 @@ fn load_config() -> Config {
                     "name" => c.name = v,
                     "verbose" => c.verbose = v == "1" || v.eq_ignore_ascii_case("true"),
                     "p2p" => c.p2p = v != "0" && !v.eq_ignore_ascii_case("false"),
+                    "listed" => c.listed = Some(v == "1" || v.eq_ignore_ascii_case("true")),
                     _ => {}
                 }
             }
@@ -143,6 +147,7 @@ fn load_config() -> Config {
     if let Ok(v) = std::env::var("M2ONLINE_ROOM") { c.room = v.to_ascii_uppercase(); }
     if let Ok(v) = std::env::var("M2ONLINE_NAME") { c.name = v; }
     if std::env::var("M2ONLINE_P2P").map(|v| v == "0").unwrap_or(false) { c.p2p = false; }
+    if let Ok(v) = std::env::var("M2ONLINE_LISTED") { c.listed = Some(v == "1"); }
     if c.room.is_empty() {
         c.room = DEFAULT_ROOM.into();
     }
@@ -181,6 +186,7 @@ struct Net {
     mode: Mode,
     room: String,
     name: String,
+    listed: bool,
     lan_ip: Ipv4Addr,
     peer_id: u64,
     my_vip: AtomicU8,
@@ -248,6 +254,8 @@ fn net() -> Option<&'static Net> {
             mode,
             room: cfg.room.clone(),
             name: cfg.name.clone(),
+            // Open lobby is listed by default; private rooms only if the player says so.
+            listed: cfg.listed.unwrap_or(cfg.room == DEFAULT_ROOM),
             lan_ip,
             peer_id,
             // Serverless: pick our own address now; clashes are settled as notes arrive.
@@ -556,6 +564,13 @@ fn net_thread(n: &'static Net) {
                         name: n.name.clone(),
                     }));
                     n.expire_peers();
+                    let players = n.peers.lock().unwrap().len() + 1;
+                    let note = if n.listed {
+                        signal::lobby_json(n.peer_id, &n.name, Some(&n.room), players, env!("CARGO_PKG_VERSION"))
+                    } else {
+                        signal::lobby_json(n.peer_id, "", None, players, env!("CARGO_PKG_VERSION"))
+                    };
+                    sig.set_lobby(Some(note.into_bytes()));
                     n.punch_all();
                 }
             }
