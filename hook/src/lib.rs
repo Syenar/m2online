@@ -23,6 +23,7 @@ mod signal;
 mod update;
 mod lanhost;
 mod menu;
+mod display;
 use proto::*;
 
 // ---------------------------------------------------------------- FFI
@@ -110,6 +111,8 @@ struct Config {
     listed: Option<bool>,
     /// Check GitHub for a newer version when the game starts.
     update: bool,
+    /// Fullscreen becomes windowed fullscreen, and Alt+Enter toggles a window.
+    borderless: bool,
 }
 
 /// Room used when none is set: everyone with the mod and no room code meets here, like
@@ -126,6 +129,7 @@ fn load_config() -> Config {
         p2p: true,
         listed: None,
         update: true,
+        borderless: true,
     };
     if let Ok(text) = std::fs::read_to_string(game_dir().join("m2online.ini")) {
         for line in text.lines() {
@@ -144,6 +148,7 @@ fn load_config() -> Config {
                     "p2p" => c.p2p = v != "0" && !v.eq_ignore_ascii_case("false"),
                     "listed" => c.listed = Some(v == "1" || v.eq_ignore_ascii_case("true")),
                     "update" => c.update = v != "0" && !v.eq_ignore_ascii_case("false"),
+                    "borderless" => c.borderless = v != "0" && !v.eq_ignore_ascii_case("false"),
                     _ => {}
                 }
             }
@@ -871,6 +876,9 @@ fn init(module: *mut c_void) {
     if exe.starts_with("majesty") {
         let cfg = load_config();
         log(&menu::install(&game_dir(), &cfg.room, cfg.enabled));
+        if cfg.borderless {
+            unsafe { display::install(&[b"", b"app.dll\0", b"render.dll\0", b"ui.dll\0", b"rk_theora.dll\0"]) };
+        }
         update::start();
     }
 }
