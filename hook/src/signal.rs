@@ -123,10 +123,21 @@ fn json_str(s: &str) -> String {
 }
 
 /// The presence note for the server browser.
-pub fn lobby_json(id: u64, name: &str, room: Option<&str>, players: usize, version: &str) -> String {
+pub fn lobby_json(id: u64, name: &str, room: Option<&str>, players: usize, version: &str, host: Option<&crate::lanhost::HostInfo>) -> String {
     let t = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let host = match host {
+        Some(h) => format!(
+            "{{\"name\":{},\"map\":{},\"players\":{},\"max\":{},\"pw\":{}}}",
+            json_str(&h.name),
+            json_str(h.mission.rsplit(':').next().unwrap_or("")),
+            h.players,
+            h.max_players,
+            h.password
+        ),
+        None => "null".into(),
+    };
     format!(
-        "{{\"v\":1,\"id\":\"{id:016x}\",\"name\":{},\"room\":{},\"players\":{players},\"ver\":{},\"t\":{t}}}",
+        "{{\"v\":1,\"id\":\"{id:016x}\",\"name\":{},\"room\":{},\"players\":{players},\"ver\":{},\"host\":{host},\"t\":{t}}}",
         json_str(name),
         room.map(json_str).unwrap_or_else(|| "null".into()),
         json_str(version)
@@ -420,10 +431,13 @@ mod tests {
 
     #[test]
     fn lobby_note_is_escaped_json() {
-        let j = lobby_json(1, "Sam \"the\" \\king\n", Some("PUBLIC"), 2, "0.3.0");
+        let j = lobby_json(1, "Sam \"the\" \\king\n", Some("PUBLIC"), 2, "0.3.0", None);
         assert!(j.contains(r#""name":"Sam \"the\" \\king""#), "{j}");
         assert!(j.contains(r#""room":"PUBLIC""#) && j.contains(r#""players":2"#));
-        assert!(lobby_json(1, "x", None, 0, "0.3.0").contains(r#""room":null"#));
+        assert!(lobby_json(1, "x", None, 0, "0.3.0", None).contains(r#""room":null"#));
+        let h = crate::lanhost::HostInfo { name: "War \"1\"".into(), mission: "multiplayer_missions/mp_01:mp_01".into(), max_players: 2, players: 1, password: false };
+        let j = lobby_json(1, "x", Some("PUBLIC"), 1, "0.4.1", Some(&h));
+        assert!(j.contains(r#""host":{"name":"War \"1\"","map":"mp_01","players":1,"max":2,"pw":false}"#), "{j}");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 mod proto;
 mod signal;
 mod update;
+mod lanhost;
 use proto::*;
 
 // ---------------------------------------------------------------- FFI
@@ -572,9 +573,9 @@ fn net_thread(n: &'static Net) {
                     n.expire_peers();
                     let players = n.peers.lock().unwrap().len() + 1;
                     let note = if n.listed {
-                        signal::lobby_json(n.peer_id, &n.name, Some(&n.room), players, env!("CARGO_PKG_VERSION"))
+                        signal::lobby_json(n.peer_id, &n.name, Some(&n.room), players, env!("CARGO_PKG_VERSION"), lanhost::current().as_ref())
                     } else {
-                        signal::lobby_json(n.peer_id, "", None, players, env!("CARGO_PKG_VERSION"))
+                        signal::lobby_json(n.peer_id, "", None, players, env!("CARGO_PKG_VERSION"), None)
                     };
                     sig.set_lobby(Some(note.into_bytes()));
                     n.punch_all();
@@ -693,6 +694,7 @@ unsafe extern "system" fn hook_sendto(s: Socket, buf: *const u8, len: i32, flags
         }
         if let Some(n) = net() {
             let payload = std::slice::from_raw_parts(buf, len as usize);
+            lanhost::on_send(payload);
             if let Some(v) = vip_of(dst.addr) {
                 n.send_game(v, sock_port(s), dst_port, payload);
                 return len;
