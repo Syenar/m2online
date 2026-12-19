@@ -13,7 +13,9 @@ No game files are changed or included. The installer adds two files to your inst
    Majesty 2 install, or asks you to point at the folder that has `Majesty2.exe`.
 2. Pick a room code. `PUBLIC` is the open lobby. Any other code (for example `K7QX2M`) is
    private to the friends you share it with.
-3. Start the game the usual way, open Multiplayer > LAN, then host or join.
+3. Start the game the usual way, open Multiplayer > **Online: PUBLIC** (the mod puts it
+   where the dead Internet/GameSpy button was), then host or join. Multiplayer > LAN goes
+   online too.
 
 **Server browser:** [syenar.github.io/m2online](https://syenar.github.io/m2online/) lists open
 rooms and who's in them, live. Click Join and the game starts in that room. The open lobby
@@ -40,6 +42,11 @@ If something goes wrong, `m2online.log` in the game folder says what happened. S
   - Each player gets a virtual LAN address `10.77.0.N`, and the game is told that this is
     its IP.
   - LAN broadcasts (the game list) go to everyone in the room.
+- **Menu** (`hook/src/menu.rs`). At start-up the hook reads the game's own
+  `menu_multiplayer.xml` from its resource pak, points the Internet button at the LAN
+  screen, labels it "Online: ROOM", and writes the result to `resource.mod`, where the game
+  takes loose override files. The file is marked as generated; uninstalling removes it,
+  and the hook never overwrites a menu file that isn't its own.
   - Packets to `10.77.0.N` go straight to that player over a hole-punched UDP path.
   - Incoming packets reach the game on loopback, with the sender rewritten to
     `10.77.0.N`.

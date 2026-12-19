@@ -22,6 +22,7 @@ mod proto;
 mod signal;
 mod update;
 mod lanhost;
+mod menu;
 use proto::*;
 
 // ---------------------------------------------------------------- FFI
@@ -868,6 +869,8 @@ fn init(module: *mut c_void) {
     // Only inside the game itself (not the tester).
     let exe = std::env::current_exe().ok().and_then(|p| p.file_name().map(|f| f.to_string_lossy().to_lowercase())).unwrap_or_default();
     if exe.starts_with("majesty") {
+        let cfg = load_config();
+        log(&menu::install(&game_dir(), &cfg.room, cfg.enabled));
         update::start();
     }
 }

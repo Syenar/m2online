@@ -281,6 +281,9 @@ function uninstall(dir: string) {
   if (isOurs(target)) unlinkSync(target);
   if (existsSync(backup)) renameSync(backup, target);
   for (const f of ["m2online.ini", "m2online.log", "m2online-update.txt", "dinput8.dll.old", "dinput8.dll.new", JOIN_SCRIPT]) if (existsSync(join(dir, f))) unlinkSync(join(dir, f));
+  // The Online button: a menu override the mod writes into resource.mod, marked as ours.
+  const menu = join(dir, "resource.mod", "interface", "enGUIne", "Skins", "General", "Windows", "menu_multiplayer.xml");
+  if (existsSync(menu) && readFileSync(menu, "utf8").slice(0, 256).includes("m2online: generated")) unlinkSync(menu);
   Bun.spawnSync(["reg", "delete", "HKCU\\Software\\Classes\\m2online", "/f"]);
   console.log(`Removed m2online from ${dir}. The game is back to stock.`);
 }
