@@ -16,7 +16,7 @@ import { createHash } from "node:crypto";
 // Embedded into the compiled exe by `bun build --compile`.
 import hookPath from "../hook/target/i686-pc-windows-msvc/release/m2online.dll" with { type: "file" };
 
-const VERSION = "0.4.1";
+const VERSION = "0.4.2";
 const REPO = "Syenar/m2online";
 const DEFAULT_RELAY = process.env.M2ONLINE_DEFAULT_RELAY ?? ""; // optional, baked in at build time
 const MARKER = "m2online"; // our DLL contains this string; used to recognise our own file
